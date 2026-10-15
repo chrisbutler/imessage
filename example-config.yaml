@@ -88,6 +88,20 @@ imessage:
     delete_media_after_upload: false
 
     bluebubbles_url:
+    # Requires macOS Tahoe 26+ and a custom BlueBubbles server/helper with emoji Tapback support.
+    # Stock BlueBubbles 1.9.x does not support this API.
+    bluebubbles_custom_emoji_reactions: false
+    # Optional existing Matrix room IDs that should use Beeper Android's generic
+    # emoji picker. Android 4.60.0 hardcodes six reactions for imessagego.
+    # This changes client protocol metadata only; it may affect icons/filters.
+    # Requires custom emoji support. Remove a room and restart to restore its
+    # normal protocol metadata. Keep room IDs private when sharing this file.
+    bluebubbles_android_picker_compat_rooms: []
+    # Existing SMS/MMS rooms where Apple Messages custom emoji support has been
+    # verified. Include unified "any" rooms here too, to retain SMS restrictions
+    # on replies/editing while enabling Unicode reactions. For Android's full
+    # picker, also include these rooms in bluebubbles_android_picker_compat_rooms.
+    bluebubbles_sms_emoji_reaction_rooms: []
     bluebubbles_password:
 
 # Segment settings for collecting some debug data.
