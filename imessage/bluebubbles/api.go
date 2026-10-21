@@ -1059,13 +1059,11 @@ func (bb *blueBubbles) GetContactInfo(identifier string) (resp *imessage.Contact
 	bb.log.Trace().Bool("matched", contact != nil).Msg("GetContactInfo: contact lookup complete")
 
 	if contact != nil {
-		resp, _ = bb.convertBBContactToiMessageContact(contact)
-		return resp, nil
+		return bb.convertBBContactToiMessageContact(contact)
 
 	}
-	err = errors.New("no contacts found for address")
-	bb.log.Err(err).Str("identifier", identifier).Msg("No contacts matched address, aborting contact retrieval")
-	return nil, err
+	// Unknown numbers and short codes are normal, rather than contact-service failures.
+	return nil, nil
 }
 
 func (bb *blueBubbles) GetContactList() (resp []*imessage.Contact, err error) {

@@ -80,3 +80,11 @@ func TestContactRefreshUpdatesProfilesAndRetainsCacheOnFailure(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestUnknownContactIsNotAServiceFailure(t *testing.T) {
+	bb := &blueBubbles{log: zerolog.Nop()}
+	contact, err := bb.GetContactInfo("unknown@example.org")
+	if contact != nil || err != nil {
+		t.Fatalf("unknown contact returned service failure: %v", err)
+	}
+}
