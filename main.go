@@ -545,9 +545,10 @@ func (br *IMBridge) Start() {
 
 	go br.refreshRoomFeatures()
 	go func() {
-		br.syncBlueBubblesContactProfiles()
 		br.StartupSync()
+		br.syncBlueBubblesContactProfiles()
 	}()
+	go br.writeBlueBubblesHealth()
 	br.ZLog.Info().Msg("Initialization complete")
 	go br.PeriodicSync()
 }
@@ -564,7 +565,19 @@ func (br *IMBridge) StartupSync() {
 	forceUpdateBridgeInfo := br.sendStatusUpdateInfo ||
 		br.DB.KV.Get(database.KVBridgeInfoVersion) != database.ExpectedBridgeInfoVersion
 	alreadySynced := make(map[string]bool)
-	for _, portal := range br.GetAllPortals() {
+	portals := br.nativeSyncPortals(br.GetAllPortals())
+	var recentChats []imessage.ChatIdentifier
+	if br.Config.IMessage.Platform == "bluebubbles" {
+		maxAge := time.Duration(br.Config.Bridge.Backfill.InitialSyncMaxAge) * 24 * time.Hour
+		var err error
+		recentChats, err = br.IM.GetChatsWithMessagesAfter(time.Now().Add(-maxAge))
+		if err != nil {
+			br.ZLog.Warn().Err(err).Msg("Failed to prioritize recently active chats for catchup")
+		} else {
+			portals = prioritizePortalsForSync(portals, recentChats)
+		}
+	}
+	for _, portal := range portals {
 		removed := portal.CleanupIfEmpty(true)
 		if !removed && len(portal.MXID) > 0 {
 			if br.Config.Bridge.DisableSMSPortals && portal.Identifier.Service == "SMS" && !portal.Identifier.IsGroup {
@@ -593,7 +606,11 @@ func (br *IMBridge) StartupSync() {
 		br.DB.KV.Set(database.KVBridgeInfoVersion, database.ExpectedBridgeInfoVersion)
 	}
 	syncChatMaxAge := time.Duration(br.Config.Bridge.Backfill.InitialSyncMaxAge*24*60) * time.Minute
-	chats, err := br.IM.GetChatsWithMessagesAfter(time.Now().Add(-syncChatMaxAge))
+	chats := recentChats
+	err = nil
+	if chats == nil {
+		chats, err = br.IM.GetChatsWithMessagesAfter(time.Now().Add(-syncChatMaxAge))
+	}
 	if err != nil {
 		br.ZLog.Error().Err(err).Msg("Failed to get chat list to backfill")
 		return
@@ -628,7 +645,7 @@ func (br *IMBridge) PeriodicSync() {
 			}
 			br.syncBlueBubblesContactProfiles()
 		}
-		for _, portal := range br.GetAllPortals() {
+		for _, portal := range br.nativeSyncPortals(br.GetAllPortals()) {
 			if len(portal.MXID) > 0 {
 				portal.log.Infoln("Syncing portal (periodic sync, existing portal)")
 				portal.Sync(false)

@@ -2,6 +2,7 @@ package bluebubbles
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,10 +10,12 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,7 +63,15 @@ type blueBubbles struct {
 	contactsLock        sync.RWMutex
 	contactsRefreshLock sync.Mutex
 
-	bbRequestLock sync.Mutex
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wsLock       sync.Mutex
+	eventQueue   chan []byte
+	recoveryWake chan struct{}
+	healthLock   sync.Mutex
+	health       TransportHealth
+	httpClient   *http.Client
+	mediaClient  *http.Client
 
 	usingPrivateAPI            bool
 	serverOSVersion            string
@@ -68,7 +79,9 @@ type blueBubbles struct {
 }
 
 func NewBlueBubblesConnector(bridge imessage.Bridge) (imessage.API, error) {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &blueBubbles{
+		ctx: ctx, cancel: cancel, eventQueue: make(chan []byte, 256), recoveryWake: make(chan struct{}, 1),
 		bridge: bridge,
 		log:    bridge.GetZLog().With().Str("component", "bluebubbles").Logger(),
 
@@ -97,7 +110,10 @@ func (bb *blueBubbles) Start(readyCallback func()) error {
 		bb.log.Warn().Err(err).Msg("Failed to refresh contact cache at startup")
 	}
 
+	go bb.processEvents()
+	go bb.recoverHistory()
 	if err := bb.connectAndListen(); err != nil {
+		bb.Stop()
 		return err
 	}
 
@@ -109,6 +125,9 @@ func (bb *blueBubbles) Start(readyCallback func()) error {
 
 func (bb *blueBubbles) Stop() {
 	bb.log.Trace().Msg("Stop")
+	if bb.cancel != nil {
+		bb.cancel()
+	}
 	bb.stopListening()
 }
 
@@ -117,21 +136,31 @@ func (bb *blueBubbles) connectAndListen() error {
 	if err != nil {
 		return err
 	}
-
+	bb.wsLock.Lock()
+	if err := bb.requestContext().Err(); err != nil {
+		bb.wsLock.Unlock()
+		ws.Close()
+		return err
+	}
 	bb.ws = ws
+	bb.setConnected(true)
+	bb.wsLock.Unlock()
+	bb.requestRecovery()
 	go bb.listenWebSocket()
-
 	return nil
 }
 
 func (bb *blueBubbles) connectToWebSocket() (*websocket.Conn, error) {
-	ws, _, err := websocket.DefaultDialer.Dial(bb.wsUrl(), nil)
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = 10 * time.Second
+	ws, _, err := dialer.DialContext(bb.requestContext(), bb.wsUrl(), nil)
 	if err != nil {
-		return nil, err
+		return nil, safeTransportError(err)
 	}
-	err = ws.WriteMessage(websocket.TextMessage, []byte("40"))
-	if err != nil {
-		ws.Close() // Close the connection if write fails
+	ws.SetReadLimit(16 << 20)
+	_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := ws.WriteMessage(websocket.TextMessage, []byte("40")); err != nil {
+		ws.Close()
 		return nil, err
 	}
 	return ws, nil
@@ -140,30 +169,52 @@ func (bb *blueBubbles) connectToWebSocket() (*websocket.Conn, error) {
 func (bb *blueBubbles) listenWebSocket() {
 	for {
 		if err := bb.pollMessages(); err != nil {
-			bb.log.Error().Err(err).Msg("Error polling messages from WebSocket")
-			// Reconnect logic here
-			if err := bb.reconnect(); err != nil {
-				bb.log.Error().Err(err).Msg("Failed to reconnect to WebSocket")
-				bb.stopListening()
-				return
-			} else {
+			if bb.requestContext().Err() != nil {
 				return
 			}
+			bb.log.Warn().Err(err).Msg("BlueBubbles websocket disconnected; retrying until stopped")
+			bb.setConnected(false)
+			_ = bb.reconnect()
+			return
 		}
 	}
 }
 
 func (bb *blueBubbles) pollMessages() error {
-	_, payload, err := bb.ws.ReadMessage()
+	bb.wsLock.Lock()
+	ws := bb.ws
+	bb.wsLock.Unlock()
+	_ = ws.SetReadDeadline(time.Now().Add(90 * time.Second))
+	_, payload, err := ws.ReadMessage()
 	if err != nil {
 		return err
 	}
-
+	bb.healthLock.Lock()
+	bb.health.LastFrame = time.Now()
+	bb.healthLock.Unlock()
 	if bytes.Equal(payload, []byte("2")) {
-		bb.log.Debug().Msg("Received ping from BlueBubbles websocket")
-		bb.ws.WriteMessage(websocket.TextMessage, []byte("3"))
-		return nil
+		_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return ws.WriteMessage(websocket.TextMessage, []byte("3"))
 	}
+	if bytes.HasPrefix(payload, []byte("42")) {
+		if bb.eventQueue == nil {
+			return bb.dispatchEvent(payload)
+		}
+		select {
+		case bb.eventQueue <- append([]byte(nil), payload...):
+		default:
+			bb.healthLock.Lock()
+			bb.health.QueueOverflows++
+			bb.healthLock.Unlock()
+			bb.requestRecovery()
+			bb.log.Error().Msg("BlueBubbles event queue full; scheduling history reconciliation")
+		}
+	}
+	return nil
+}
+
+func (bb *blueBubbles) dispatchEvent(payload []byte) error {
+	var err error
 
 	if bytes.HasPrefix(payload, []byte("42")) {
 		payload = bytes.TrimPrefix(payload, []byte("42"))
@@ -172,6 +223,10 @@ func (bb *blueBubbles) pollMessages() error {
 		if err := json.Unmarshal(payload, &incomingWebsocketMessage); err != nil {
 			bb.log.Error().Err(err).Msg("Error parsing message from BlueBubbles websocket")
 			return err
+		}
+
+		if len(incomingWebsocketMessage) != 2 {
+			return fmt.Errorf("invalid Socket.IO event: expected name and data")
 		}
 
 		var websocketMessageType string
@@ -245,41 +300,39 @@ func (bb *blueBubbles) pollMessages() error {
 			bb.log.Warn().Any("WebsocketMessageType", incomingWebsocketMessage[0]).Msg("Unknown websocket message type")
 		}
 	}
-	return nil
+	return err
 }
 
 func (bb *blueBubbles) reconnect() error {
-	const maxRetryCount = 12
-	retryCount := 0
-
 	bb.stopListening()
-
+	delay := 200 * time.Millisecond
 	for {
-		bb.log.Info().Msg("Attempting to reconnect to BlueBubbles WebSocket...")
-		if retryCount >= maxRetryCount {
-			err := errors.New("maximum retry attempts reached")
-			bb.log.Error().Err(err).Msg("Maximum retry attempts reached, stopping reconnection attempts to BlueBubbles.")
-			return err
+		select {
+		case <-bb.requestContext().Done():
+			return bb.requestContext().Err()
+		case <-time.After(delay):
 		}
-		retryCount++
-		// Exponential backoff: 2^retryCount * 100ms
-		sleepTime := time.Duration(math.Pow(2, float64(retryCount))) * 100 * time.Millisecond
-		bb.log.Info().Dur("sleepTime", sleepTime).Msg("Sleeping specified duration before retrying...")
-		time.Sleep(sleepTime)
-		if err := bb.connectAndListen(); err != nil {
-			bb.log.Error().Err(err).Msg("Error reconnecting to WebSocket")
-		} else {
-			bb.log.Info().Msg("Successfully reconnected to BlueBubbles websocket.")
+		if err := bb.connectAndListen(); err == nil {
 			return nil
+		} else {
+			bb.log.Warn().Err(err).Dur("retry_in", delay).Msg("BlueBubbles reconnect failed")
+		}
+		if delay < 30*time.Second {
+			delay *= 2
+			if delay > 30*time.Second {
+				delay = 30 * time.Second
+			}
 		}
 	}
 }
 
 func (bb *blueBubbles) stopListening() {
+	bb.wsLock.Lock()
+	defer bb.wsLock.Unlock()
 	if bb.ws != nil {
-		bb.ws.WriteMessage(websocket.CloseMessage, []byte{})
-		bb.ws.Close()
+		_ = bb.ws.Close()
 	}
+	bb.setConnected(false)
 }
 
 func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) {
@@ -302,7 +355,8 @@ func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) 
 	select {
 	case bb.messageChan <- message:
 	default:
-		bb.log.Warn().Msg("Incoming message buffer is full")
+		bb.requestRecovery()
+		bb.log.Warn().Msg("Incoming message buffer is full; scheduling reconciliation")
 	}
 
 	if message.IsEdited || message.IsRetracted {
@@ -317,7 +371,8 @@ func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) 
 			ReadAt:     message.ReadAt,
 		}:
 		default:
-			bb.log.Warn().Msg("Incoming message buffer is full")
+			bb.requestRecovery()
+			bb.log.Warn().Msg("Incoming message buffer is full; scheduling reconciliation")
 		}
 	} else if message.IsDelivered {
 		select {
@@ -328,16 +383,39 @@ func (bb *blueBubbles) handleNewMessage(rawMessage json.RawMessage) (err error) 
 			Service:  imessage.ParseIdentifier(message.ChatGUID).Service,
 		}:
 		default:
-			bb.log.Warn().Msg("Incoming message buffer is full")
+			bb.requestRecovery()
+			bb.log.Warn().Msg("Incoming message buffer is full; scheduling reconciliation")
 		}
 	}
 
 	return nil
 }
 
-func (bb *blueBubbles) handleMessageSendError(rawMessage json.RawMessage) (err error) {
-	bb.log.Trace().RawJSON("rawMessage", rawMessage).Msg("handleMessageSendError")
-	return nil // beeper should get the error back during the send response
+func (bb *blueBubbles) handleMessageSendError(rawMessage json.RawMessage) error {
+	var data Message
+	if err := json.Unmarshal(rawMessage, &data); err != nil {
+		return err
+	}
+	if data.GUID == "" {
+		return errors.New("send error has no message GUID")
+	}
+	if len(data.Chats) == 0 {
+		var response MessageResponse
+		if err := bb.apiGet("/api/v1/message/"+url.PathEscape(data.GUID), map[string]string{"with": "chat"}, &response); err != nil {
+			return err
+		}
+		data.Chats = response.Data.Chats
+	}
+	if len(data.Chats) == 0 || data.Chats[0].GUID == "" {
+		return errors.New("send error has no chat GUID")
+	}
+	status := &imessage.SendMessageStatus{GUID: data.GUID, ChatGUID: data.Chats[0].GUID, Status: "failed", StatusCode: fmt.Sprintf("bluebubbles_%d", data.Error), Message: "Messages reported that this message could not be sent.", Service: imessage.ParseIdentifier(data.Chats[0].GUID).Service}
+	select {
+	case bb.messageStatusChan <- status:
+		return nil
+	case <-bb.requestContext().Done():
+		return bb.requestContext().Err()
+	}
 }
 
 func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err error) {
@@ -350,6 +428,9 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 		return err
 	}
 
+	if data.DateEdited == 0 && data.DateRetracted == 0 {
+		data.Attachments = nil
+	}
 	message, err := bb.convertBBMessageToiMessage(data)
 
 	if err != nil {
@@ -361,7 +442,8 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 		select {
 		case bb.messageChan <- message:
 		default:
-			bb.log.Warn().Msg("Incoming message buffer is full")
+			bb.requestRecovery()
+			bb.log.Warn().Msg("Incoming message buffer is full; scheduling reconciliation")
 		}
 	} else if message.IsRead {
 		select {
@@ -373,7 +455,8 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 			ReadAt:     message.ReadAt,
 		}:
 		default:
-			bb.log.Warn().Msg("Incoming message buffer is full")
+			bb.requestRecovery()
+			bb.log.Warn().Msg("Incoming message buffer is full; scheduling reconciliation")
 		}
 	} else if message.IsDelivered {
 		select {
@@ -384,7 +467,8 @@ func (bb *blueBubbles) handleMessageUpdated(rawMessage json.RawMessage) (err err
 			Service:  imessage.ParseIdentifier(message.ChatGUID).Service,
 		}:
 		default:
-			bb.log.Warn().Msg("Incoming message buffer is full")
+			bb.requestRecovery()
+			bb.log.Warn().Msg("Incoming message buffer is full; scheduling reconciliation")
 		}
 	}
 
@@ -440,6 +524,9 @@ func (bb *blueBubbles) chatRoomUpdate(rawMessage json.RawMessage, eventName stri
 		bb.log.Error().Interface("rawMessage", rawMessage).Str("event", eventName).Msg("Received chat update event without a chat to update")
 	}
 
+	if len(data.Chats) == 0 {
+		return errors.New("BlueBubbles chat event has no chat metadata")
+	}
 	chat, err := bb.convertBBChatToiMessageChat(data.Chats[0])
 
 	if err != nil {
@@ -556,6 +643,9 @@ func (bb *blueBubbles) queryChatMessages(query MessageQueryRequest, allResults [
 
 	// If there are more messages to fetch and pagination is enabled
 	if paginate && (nextPageOffset < resp.Metadata.Total) {
+		if nextPageOffset <= int64(query.Offset) || len(resp.Data) == 0 {
+			return nil, errors.New("BlueBubbles message pagination made no progress")
+		}
 		// If the next page offset exceeds the maximum limit, adjust the query
 		if nextLimit > 0 && nextPageOffset+int64(nextLimit) > resp.Metadata.Total {
 			nextLimit = int(resp.Metadata.Total - nextPageOffset)
@@ -633,7 +723,7 @@ func (bb *blueBubbles) GetMessagesSinceDate(chatID string, minDate time.Time, ba
 		imessage, err := bb.convertBBMessageToiMessage(messsage)
 		if err != nil {
 			bb.log.Warn().Err(err).Msg("Failed to convert message from BlueBubbles format to Matrix format")
-			continue
+			return nil, err
 		}
 		resp = append(resp, imessage)
 	}
@@ -826,6 +916,9 @@ func (bb *blueBubbles) queryChats(query ChatQueryRequest, allResults []Chat) ([]
 
 	nextPageOffset := resp.Metadata.Offset + resp.Metadata.Limit
 	if nextPageOffset < resp.Metadata.Total {
+		if nextPageOffset <= query.Offset || len(resp.Data) == 0 {
+			return nil, errors.New("BlueBubbles chat pagination made no progress")
+		}
 		query.Offset = nextPageOffset
 		query.Limit = resp.Metadata.Limit
 		return bb.queryChats(query, allResults)
@@ -1147,6 +1240,9 @@ func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToP
 		return nil, errors.New("could not send message")
 	}
 
+	if res.Data.GUID == "" {
+		return nil, errors.New("BlueBubbles send response is missing the message GUID")
+	}
 	return &imessage.SendResponse{
 		GUID:    res.Data.GUID,
 		Service: res.Data.Handle.Service,
@@ -1256,14 +1352,18 @@ func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string
 	}
 
 	formData := map[string]interface{}{
-		"chatGuid":            chatID,
-		"tempGuid":            fmt.Sprintf("temp-%s", RandString(8)),
-		"name":                filename,
-		"method":              method,
-		"attachment":          attachment,
-		"isAudioMessage":      voiceMemo,
-		"selectedMessageGuid": replyTo,
-		"partIndex":           replyToPart,
+		"chatGuid":       chatID,
+		"tempGuid":       fmt.Sprintf("temp-%s", RandString(8)),
+		"name":           filename,
+		"method":         method,
+		"attachment":     attachment,
+		"isAudioMessage": voiceMemo,
+	}
+	// An empty multipart field is still a non-null reply target to the helper.
+	// Leave optional reply fields absent for ordinary attachments.
+	if replyTo != "" {
+		formData["selectedMessageGuid"] = replyTo
+		formData["partIndex"] = replyToPart
 	}
 
 	if bb.usingPrivateAPI {
@@ -1275,6 +1375,12 @@ func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string
 	var response SendTextResponse
 	if err := bb.apiPostAsFormData(path, formData, &response); err != nil {
 		return nil, err
+	}
+	if response.Status != http.StatusOK || response.Error != nil {
+		return nil, fmt.Errorf("BlueBubbles attachment send failed (status %d): %s: %v", response.Status, response.Message, response.Error)
+	}
+	if response.Data.GUID == "" {
+		return nil, errors.New("BlueBubbles attachment response is missing the message GUID")
 	}
 
 	if !bb.usingPrivateAPI {
@@ -1479,30 +1585,8 @@ func (bb *blueBubbles) apiURL(path string, queryParams map[string]string) string
 	return url
 }
 
-func (bb *blueBubbles) apiGet(path string, queryParams map[string]string, target interface{}) (err error) {
-	url := bb.apiURL(path, queryParams)
-
-	bb.bbRequestLock.Lock()
-	response, err := http.Get(url)
-	bb.bbRequestLock.Unlock()
-	if err != nil {
-		bb.log.Error().Err(err).Msg("Error making GET request")
-		return err
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		bb.log.Error().Err(err).Msg("Error reading response body")
-		return err
-	}
-
-	if err := json.Unmarshal(responseBody, target); err != nil {
-		bb.log.Error().Err(err).Msg("Error unmarshalling response body")
-		return err
-	}
-
-	return nil
+func (bb *blueBubbles) apiGet(path string, queryParams map[string]string, target interface{}) error {
+	return bb.jsonRequest(http.MethodGet, path, queryParams, nil, "", target, false)
 }
 
 func (bb *blueBubbles) apiPost(path string, payload interface{}, target interface{}) error {
@@ -1513,53 +1597,19 @@ func (bb *blueBubbles) apiDelete(path string, payload interface{}, target interf
 	return bb.apiRequest("DELETE", path, payload, target)
 }
 
-func (bb *blueBubbles) apiRequest(method, path string, payload interface{}, target interface{}) (err error) {
-	url := bb.apiURL(path, map[string]string{})
-
-	var payloadJSON []byte
+func (bb *blueBubbles) apiRequest(method, path string, payload interface{}, target interface{}) error {
+	var body []byte
+	var err error
 	if payload != nil {
-		payloadJSON, err = json.Marshal(payload)
+		body, err = json.Marshal(payload)
 		if err != nil {
-			bb.log.Error().Err(err).Msg("Error marshalling payload")
 			return err
 		}
 	}
-
-	req, err := http.NewRequest(method, url, bytes.NewBuffer(payloadJSON))
-	if err != nil {
-		bb.log.Error().Err(err).Str("method", method).Msg("Error creating request")
-		return err
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{}
-	bb.bbRequestLock.Lock()
-	response, err := client.Do(req)
-	bb.bbRequestLock.Unlock()
-	if err != nil {
-		bb.log.Error().Err(err).Str("method", method).Msg("Error making request")
-		return err
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		bb.log.Error().Err(err).Msg("Error reading response body")
-		return err
-	}
-
-	if err := json.Unmarshal(responseBody, target); err != nil {
-		bb.log.Error().Err(err).Msg("Error unmarshalling response body")
-		return err
-	}
-
-	return nil
+	return bb.jsonRequest(method, path, nil, bytes.NewReader(body), "application/json", target, false)
 }
 
 func (bb *blueBubbles) apiPostAsFormData(path string, formData map[string]interface{}, target interface{}) error {
-	url := bb.apiURL(path, map[string]string{})
-
 	// Create a new buffer to store the file content
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -1567,9 +1617,13 @@ func (bb *blueBubbles) apiPostAsFormData(path string, formData map[string]interf
 	for key, value := range formData {
 		switch v := value.(type) {
 		case int, bool:
-			writer.WriteField(key, fmt.Sprint(v))
+			if err := writer.WriteField(key, fmt.Sprint(v)); err != nil {
+				return err
+			}
 		case string:
-			writer.WriteField(key, v)
+			if err := writer.WriteField(key, v); err != nil {
+				return err
+			}
 		case []byte:
 			part, err := writer.CreateFormFile(key, "file.bin")
 			if err != nil {
@@ -1587,32 +1641,11 @@ func (bb *blueBubbles) apiPostAsFormData(path string, formData map[string]interf
 	}
 
 	// Close the multipart writer
-	writer.Close()
-
-	// Make the HTTP POST request
-	bb.bbRequestLock.Lock()
-	response, err := http.Post(url, writer.FormDataContentType(), &body)
-	bb.bbRequestLock.Unlock()
-	if err != nil {
-		bb.log.Error().Err(err).Msg("Error making POST request")
-		return err
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		bb.log.Error().Err(err).Msg("Error reading response body")
+	if err := writer.Close(); err != nil {
 		return err
 	}
 
-	if err := json.Unmarshal(responseBody, target); err != nil {
-		bb.log.Error().Err(err).Msg("Error unmarshalling response body")
-		return err
-	}
-
-	bb.log.Trace()
-
-	return nil
+	return bb.jsonRequest(http.MethodPost, path, nil, &body, writer.FormDataContentType(), target, true)
 }
 
 func (bb *blueBubbles) convertBBContactToiMessageContact(bbContact *Contact) (*imessage.Contact, error) {
@@ -1652,6 +1685,9 @@ func (bb *blueBubbles) convertBBContactToiMessageContact(bbContact *Contact) (*i
 
 func (bb *blueBubbles) convertBBMessageToiMessage(bbMessage Message) (*imessage.Message, error) {
 
+	if bbMessage.GUID == "" || len(bbMessage.Chats) == 0 || bbMessage.Chats[0].GUID == "" {
+		return nil, errors.New("BlueBubbles message is missing GUID or chat")
+	}
 	var message imessage.Message
 
 	// Convert bluebubbles.Message to imessage.Message
@@ -1717,11 +1753,10 @@ func (bb *blueBubbles) convertBBMessageToiMessage(bbMessage Message) (*imessage.
 
 	// Attachments
 	message.Attachments = make([]*imessage.Attachment, len(bbMessage.Attachments))
-	for i, attachment := range bbMessage.Attachments {
-		attachment, err := bb.downloadAttachment(attachment.GUID)
+	for i, sourceAttachment := range bbMessage.Attachments {
+		attachment, err := bb.downloadAttachment(sourceAttachment.GUID)
 		if err != nil {
-			bb.log.Err(err).Str("attachmentGUID", attachment.GUID).Msg("Failed to download attachment")
-			continue
+			return nil, fmt.Errorf("failed to download attachment %s: %w", sourceAttachment.GUID, err)
 		}
 
 		message.Attachments[i] = attachment
@@ -1770,15 +1805,26 @@ func (bb *blueBubbles) downloadAttachment(guid string) (attachment *imessage.Att
 		bb.log.Err(err).Str("guid", guid).Msg("Failed to get attachment from BlueBubbles")
 		return nil, err
 	}
+	if attachmentResponse.Status != http.StatusOK {
+		return nil, fmt.Errorf("BlueBubbles attachment lookup failed (status %d): %s", attachmentResponse.Status, attachmentResponse.Message)
+	}
 
 	url := bb.apiURL(fmt.Sprintf("/api/v1/attachment/%s/download", guid), map[string]string{})
 
-	response, err := http.Get(url)
+	req, err := http.NewRequestWithContext(bb.requestContext(), http.MethodGet, url, nil)
 	if err != nil {
-		bb.log.Error().Err(err).Msg("Error making GET request")
 		return nil, err
 	}
+	response, err := bb.client(true).Do(req)
+	if err != nil {
+		bb.log.Error().Err(err).Msg("Error making GET request")
+		return nil, safeTransportError(err)
+	}
 	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		errorBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return nil, fmt.Errorf("BlueBubbles attachment download returned HTTP %d: %s", response.StatusCode, errorBody)
+	}
 
 	tempFile, err := os.CreateTemp(os.TempDir(), guid)
 	if err != nil {
@@ -1787,17 +1833,32 @@ func (bb *blueBubbles) downloadAttachment(guid string) (attachment *imessage.Att
 	}
 	defer tempFile.Close()
 
-	_, err = io.Copy(tempFile, response.Body)
+	written, err := io.Copy(tempFile, response.Body)
 	if err != nil {
+		_ = os.Remove(tempFile.Name())
 		bb.log.Error().Err(err).Msg("Error copying response body to temp file")
 		return nil, err
 	}
+	if written == 0 {
+		_ = os.Remove(tempFile.Name())
+		return nil, errors.New("BlueBubbles attachment download returned an empty file")
+	}
 
+	// BlueBubbles may convert HEIC or other formats while serving the file.
+	// Describe the downloaded bytes, rather than the original database format.
+	mimeType := attachmentResponse.Data.MimeType
+	if servedType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type")); err == nil && servedType != "application/octet-stream" {
+		mimeType = servedType
+	}
+	fileName := attachmentResponse.Data.TransferName
+	if _, params, err := mime.ParseMediaType(response.Header.Get("Content-Disposition")); err == nil && params["filename"] != "" {
+		fileName = filepath.Base(params["filename"])
+	}
 	return &imessage.Attachment{
 		GUID:       guid, // had trouble renaming this one (guid)
 		PathOnDisk: tempFile.Name(),
-		FileName:   attachmentResponse.Data.TransferName,
-		MimeType:   attachmentResponse.Data.MimeType,
+		FileName:   fileName,
+		MimeType:   mimeType,
 	}, nil
 }
 
@@ -1895,6 +1956,7 @@ func (bb *blueBubbles) PreStartupSyncHook() (resp imessage.StartupSyncHookRespon
 	}, nil
 }
 func (bb *blueBubbles) PostStartupSyncHook() {
+	bb.requestRecovery()
 }
 
 func (bb *blueBubbles) Capabilities() imessage.ConnectorCapabilities {

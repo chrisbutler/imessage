@@ -172,6 +172,9 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 }
 
 func (user *User) ensureInvited(intent *appservice.IntentAPI, roomID id.RoomID, isDirect bool) (ok bool) {
+	if user.bridge.StateStore.IsInRoom(roomID, user.MXID) {
+		return true
+	}
 	extraContent := map[string]interface{}{}
 	if isDirect {
 		extraContent["is_direct"] = true

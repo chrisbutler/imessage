@@ -9,9 +9,9 @@ import (
 )
 
 // Beeper can retain a room-specific profile after the global ghost profile is
-// updated. Reconcile existing group members independently of native chat sync:
-// even an old group that BlueBubbles no longer returns needs current contacts.
-func (br *IMBridge) syncBlueBubblesGroupProfiles(contacts []*Puppet) {
+// updated. Reconcile existing direct-chat and group members independently of
+// native chat sync, including old rooms BlueBubbles no longer returns.
+func (br *IMBridge) syncBlueBubblesRoomProfiles(contacts []*Puppet) {
 	if br.Config.IMessage.Platform != "bluebubbles" {
 		return
 	}
@@ -22,15 +22,10 @@ func (br *IMBridge) syncBlueBubblesGroupProfiles(contacts []*Puppet) {
 		}
 	}
 	rooms, checked, updated, failed := 0, 0, 0, 0
-	seen := make(map[id.RoomID]bool)
-	for _, portal := range br.GetAllPortals() {
-		if portal == nil || !portal.Identifier.IsGroup || portal.MXID == "" || seen[portal.MXID] {
-			continue
-		}
-		seen[portal.MXID] = true
+	for _, room := range contactProfileRooms(br.GetAllPortals()) {
 		// Use Client directly: inspecting an inaccessible/left room must never
 		// cause EnsureJoined to invite or rejoin anyone.
-		members, err := br.Bot.Client.JoinedMembers(portal.MXID)
+		members, err := br.Bot.Client.JoinedMembers(room)
 		if err != nil {
 			failed++
 			continue
@@ -46,7 +41,7 @@ func (br *IMBridge) syncBlueBubblesGroupProfiles(contacts []*Puppet) {
 			if !groupProfileDiffers(member.DisplayName, member.AvatarURL, name, avatar) {
 				continue
 			}
-			changed, err := reconcileGroupMemberProfile(puppet.Intent.Client, portal.MXID, userID, name, avatar)
+			changed, err := reconcileGroupMemberProfile(puppet.Intent.Client, room, userID, name, avatar)
 			if err != nil {
 				failed++
 			} else if changed {
@@ -56,7 +51,19 @@ func (br *IMBridge) syncBlueBubblesGroupProfiles(contacts []*Puppet) {
 	}
 	br.ZLog.Info().Int("rooms", rooms).Int("checked_profiles", checked).
 		Int("updated_profiles", updated).Int("failed_operations", failed).
-		Msg("BlueBubbles group contact profile sync complete")
+		Msg("BlueBubbles room contact profile sync complete")
+}
+
+func contactProfileRooms(portals []*Portal) []id.RoomID {
+	var rooms []id.RoomID
+	seen := make(map[id.RoomID]bool)
+	for _, portal := range portals {
+		if portal != nil && portal.MXID != "" && !seen[portal.MXID] {
+			seen[portal.MXID] = true
+			rooms = append(rooms, portal.MXID)
+		}
+	}
+	return rooms
 }
 
 func groupProfileDiffers(currentName, currentAvatar, name, avatar string) bool {
