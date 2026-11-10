@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"time"
 
 	"golang.org/x/crypto/hkdf"
 
@@ -111,18 +112,23 @@ func (br *IMBridge) createMediaViewerURL(content *event.Content) (string, error)
 		return "", fmt.Errorf("failed to marshal create request: %w", err)
 	} else if req, err := http.NewRequest(http.MethodPost, createURL, &reqDataBytes); err != nil {
 		return "", fmt.Errorf("failed to prepare create request: %w", err)
-	} else if resp, err := http.DefaultClient.Do(req); err != nil {
+	} else if resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req); err != nil {
 		return "", fmt.Errorf("failed to send create request: %w", err)
-	} else if err = json.NewDecoder(resp.Body).Decode(&respData); err != nil {
-		if resp.StatusCode >= 400 {
-			return "", fmt.Errorf("server returned non-JSON error with status code %d", resp.StatusCode)
-		}
-		return "", fmt.Errorf("failed to decode response: %w", err)
-	} else if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, respData.Error)
 	} else {
-		parsedURL.Path = path.Join(origPath, respData.FileID)
-		parsedURL.Fragment = base64.RawURLEncoding.EncodeToString(mediaKey)
-		return parsedURL.String(), nil
+		defer resp.Body.Close()
+		if err = json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&respData); err != nil {
+			if resp.StatusCode >= 400 {
+				return "", fmt.Errorf("server returned non-JSON error with status code %d", resp.StatusCode)
+			}
+			return "", fmt.Errorf("failed to decode response: %w", err)
+		} else if resp.StatusCode >= 400 {
+			return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, respData.Error)
+		} else if respData.FileID == "" {
+			return "", fmt.Errorf("media viewer returned no file ID")
+		} else {
+			parsedURL.Path = path.Join(origPath, respData.FileID)
+			parsedURL.Fragment = base64.RawURLEncoding.EncodeToString(mediaKey)
+			return parsedURL.String(), nil
+		}
 	}
 }

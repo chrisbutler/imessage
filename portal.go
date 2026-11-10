@@ -1359,6 +1359,12 @@ func (portal *Portal) handleMatrixMedia(msg *event.MessageEventContent, evt *eve
 		var mediaURL string
 		mediaURL, err = portal.bridge.createMediaViewerURL(&evt.Content)
 		if err != nil {
+			if portal.bridge.Config.IMessage.Platform == "bluebubbles" {
+				// No native send has happened yet. BlueBubbles can hand the original
+				// attachment to Messages (including its native MMS handling).
+				portal.log.Warnfln("Media viewer unavailable, sending original attachment through Messages: %v", err)
+				return portal.handleMatrixMediaDirect(url, file, filename, caption, evt, messageReplyID, messageReplyPart, metadata)
+			}
 			return nil, fmt.Errorf("failed to create media viewer URL: %w", err)
 		}
 		if len(caption) > 0 {

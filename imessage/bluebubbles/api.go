@@ -1204,7 +1204,23 @@ func (bb *blueBubbles) BackfillTaskChan() <-chan *imessage.BackfillTask {
 	return bb.backfillTaskChan
 }
 
+// Modern Messages stores unified chats under any;-; even when an older Beeper
+// room still uses SMS;-;. Resolve only existing chats, without creating a new
+// conversation or changing the recipient, and let Messages select SMS or RCS.
+func (bb *blueBubbles) currentSMSChat(chatID string) string {
+	if !strings.HasPrefix(chatID, "SMS;-;") {
+		return chatID
+	}
+	unified := "any;-;" + strings.TrimPrefix(chatID, "SMS;-;")
+	var response ChatResponse
+	if err := bb.apiGet("/api/v1/chat/"+unified, nil, &response); err == nil && response.Data != nil && response.Data.GUID == unified {
+		return unified
+	}
+	return chatID
+}
+
 func (bb *blueBubbles) SendMessage(chatID, text string, replyTo string, replyToPart int, richLink *imessage.RichLink, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+	chatID = bb.currentSMSChat(chatID)
 	bb.log.Trace().Str("chatID", chatID).Str("text", text).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Any("richLink", richLink).Interface("metadata", metadata).Msg("SendMessage")
 
 	var method string
@@ -1332,6 +1348,7 @@ func (bb *blueBubbles) isPrivateAPI() bool {
 }
 
 func (bb *blueBubbles) SendFile(chatID, text, filename string, pathOnDisk string, replyTo string, replyToPart int, mimeType string, voiceMemo bool, metadata imessage.MessageMetadata) (*imessage.SendResponse, error) {
+	chatID = bb.currentSMSChat(chatID)
 	bb.log.Trace().Str("chatID", chatID).Str("text", text).Str("filename", filename).Str("pathOnDisk", pathOnDisk).Str("replyTo", replyTo).Int("replyToPart", replyToPart).Str("mimeType", mimeType).Bool("voiceMemo", voiceMemo).Interface("metadata", metadata).Msg("SendFile")
 
 	attachment, err := os.ReadFile(pathOnDisk)
