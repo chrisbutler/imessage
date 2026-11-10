@@ -209,7 +209,13 @@ func (imh *iMessageHandler) HandleMessage(msg *imessage.Message) {
 }
 
 func (imh *iMessageHandler) HandleMessageStatus(status *imessage.SendMessageStatus) {
-	portal := imh.bridge.GetPortalByGUID(status.ChatGUID)
+	chatGUID := status.ChatGUID
+	// A send from a legacy SMS room may use the current native unified chat.
+	// Deliver its status to the room that owns the Matrix event.
+	if mapped := imh.bridge.DB.Message.FindChatByGUID(status.GUID); mapped != "" {
+		chatGUID = mapped
+	}
+	portal := imh.bridge.GetPortalByGUID(chatGUID)
 	if len(portal.MXID) == 0 {
 		imh.log.Debugfln("Ignoring message status for message from unknown portal %s/%s", status.GUID, status.ChatGUID)
 		return
