@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -34,6 +36,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-imessage/database"
+	"go.mau.fi/mautrix-imessage/imessage"
 )
 
 type User struct {
@@ -45,6 +48,7 @@ type User struct {
 	DoublePuppetIntent *appservice.IntentAPI
 
 	mgmtCreateLock sync.Mutex
+	directChatLock sync.Mutex
 
 	spaceMembershipChecked bool
 
@@ -122,17 +126,43 @@ func (user *User) getDirectChats() map[id.UserID][]id.RoomID {
 	privateChats := user.bridge.DB.Portal.FindPrivateChats()
 	for _, portal := range privateChats {
 		if len(portal.MXID) > 0 {
-			// TODO Make FormatPuppetMXID work with chat GUIDs or add a field with the sender ID to portals
-			res[user.bridge.FormatPuppetMXID(portal.GUID)] = []id.RoomID{portal.MXID}
+			contact := imessage.ParseIdentifier(portal.GUID).LocalID
+			ghost := user.bridge.FormatPuppetMXID(contact)
+			res[ghost] = append(res[ghost], portal.MXID)
 		}
 	}
+	for ghost, rooms := range res {
+		slices.Sort(rooms)
+		res[ghost] = slices.Compact(rooms)
+	}
 	return res
+}
+
+func mergeDirectChats(existing, desired map[id.UserID][]id.RoomID, isGhost func(id.UserID) bool, replace bool) map[id.UserID][]id.RoomID {
+	merged := make(map[id.UserID][]id.RoomID, len(existing)+len(desired))
+	for userID, rooms := range desired {
+		merged[userID] = slices.Clone(rooms)
+	}
+	for userID, rooms := range existing {
+		if !isGhost(userID) {
+			merged[userID] = slices.Clone(rooms)
+		} else if !replace {
+			merged[userID] = append(merged[userID], rooms...)
+		}
+	}
+	for userID, rooms := range merged {
+		slices.Sort(rooms)
+		merged[userID] = slices.Compact(rooms)
+	}
+	return merged
 }
 
 func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	if !user.bridge.Config.Bridge.SyncDirectChatList || user.DoublePuppetIntent == nil {
 		return
 	}
+	user.directChatLock.Lock()
+	defer user.directChatLock.Unlock()
 	method := http.MethodPatch
 	if chats == nil {
 		chats = user.getDirectChats()
@@ -151,18 +181,16 @@ func (user *User) UpdateDirectChats(chats map[id.UserID][]id.RoomID) {
 	} else {
 		existingChats := make(map[id.UserID][]id.RoomID)
 		err = user.DoublePuppetIntent.GetAccountData(event.AccountDataDirectChats.Type, &existingChats)
-		if err != nil {
+		if err != nil && !errors.Is(err, mautrix.MNotFound) {
 			user.log.Warnln("Failed to get m.direct list to update it:", err)
 			return
 		}
-		for userID, rooms := range existingChats {
-			if _, ok := user.bridge.ParsePuppetMXID(userID); !ok {
-				// This is not a ghost user, include it in the new list
-				chats[userID] = rooms
-			} else if _, ok := chats[userID]; !ok && method == http.MethodPatch {
-				// This is a ghost user, but we're not replacing the whole list, so include it too
-				chats[userID] = rooms
-			}
+		chats = mergeDirectChats(existingChats, chats, func(userID id.UserID) bool {
+			_, ok := user.bridge.ParsePuppetMXID(userID)
+			return ok
+		}, method == http.MethodPut)
+		if reflect.DeepEqual(existingChats, chats) {
+			return
 		}
 		err = user.DoublePuppetIntent.SetAccountData(event.AccountDataDirectChats.Type, &chats)
 	}

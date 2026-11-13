@@ -545,6 +545,7 @@ func (br *IMBridge) Start() {
 
 	go br.refreshRoomFeatures()
 	go func() {
+		br.user.UpdateDirectChats(nil)
 		br.StartupSync()
 		br.syncBlueBubblesContactProfiles()
 	}()
@@ -639,6 +640,7 @@ func (br *IMBridge) PeriodicSync() {
 	for {
 		time.Sleep(time.Hour)
 		br.Log.Infoln("Executing periodic chat/contact info sync")
+		br.user.UpdateDirectChats(nil)
 		if br.Config.IMessage.Platform == "bluebubbles" {
 			if err := br.IM.RefreshContactList(); err != nil {
 				br.Log.Warnln("Failed to refresh BlueBubbles contacts; using cached profiles:", err)
