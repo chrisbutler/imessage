@@ -669,6 +669,10 @@ func (portal *Portal) getBridgeInfo() (string, CustomBridgeInfoContent) {
 			TimeoutSeconds:  portal.bridge.Config.Bridge.MaxHandleSeconds,
 		},
 	}
+	if portal.IsPrivateChat() {
+		bridgeInfo.BeeperRoomType = "dm"
+		bridgeInfo.BeeperRoomTypeV2 = "dm"
+	}
 	if portal.Identifier.Service == "SMS" {
 		if portal.bridge.Config.IMessage.Platform == "android" {
 			bridgeInfo.Protocol.ID = "android-sms"

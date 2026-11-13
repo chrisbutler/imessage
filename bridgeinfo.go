@@ -41,7 +41,9 @@ type CustomBridgeInfoSection struct {
 
 type CustomBridgeInfoContent struct {
 	event.BridgeEventContent
-	Channel CustomBridgeInfoSection `json:"channel"`
+	Channel          CustomBridgeInfoSection `json:"channel"`
+	BeeperRoomType   string                  `json:"com.beeper.room_type,omitempty"`
+	BeeperRoomTypeV2 string                  `json:"com.beeper.room_type.v2,omitempty"`
 }
 
 func init() {

@@ -36,7 +36,7 @@ const (
 	KVBridgeInfoVersion  = "bridge_info_version"
 	KVLookedForPortals   = "looked_for_portals"
 
-	ExpectedBridgeInfoVersion = "1"
+	ExpectedBridgeInfoVersion = "2"
 )
 
 func (kvq *KeyValueQuery) Get(key string) (value string) {
