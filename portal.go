@@ -508,13 +508,7 @@ func (portal *Portal) handleMessageLoop() {
 			start = time.Now()
 			thing = "iMessage"
 			portal.backfillLock.Lock()
-			if msg.HistoricalRecovery && portal.bridge.Config.Homeserver.Software == bridgeconfig.SoftwareHungry && portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
-				if !portal.bridge.BlueBubblesHasMessage(portal.GUID, msg.GUID) {
-					portal.sendBackfill("bridge-recovery-"+msg.GUID, []*imessage.Message{msg}, false, true, false)
-				}
-			} else {
-				portal.HandleiMessage(msg)
-			}
+			portal.handleIncomingMessage(msg)
 			portal.backfillLock.Unlock()
 		case readReceipt := <-portal.ReadReceipts:
 			start = time.Now()
@@ -824,20 +818,21 @@ func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
 }
 
 func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride) error {
-	return portal.createMatrixRoom(chatInfo, profileOverride, nil)
+	_, err := portal.createMatrixRoom(chatInfo, profileOverride, nil)
+	return err
 }
 
-func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride, firstLiveMessage *imessage.Message) error {
+func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride, firstLiveMessage *imessage.Message) (bool, error) {
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
 	if len(portal.MXID) > 0 {
-		return nil
+		return false, nil
 	}
 
 	intent := portal.MainIntent()
 	err := intent.EnsureRegistered()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if chatInfo == nil {
@@ -845,7 +840,7 @@ func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		chatInfo, err = portal.bridge.IM.GetChatInfo(portal.nativeChatGUID(), portal.ThreadID)
 		if err != nil && !portal.IsPrivateChat() {
 			// If there's no chat info for a group, it probably doesn't exist, and we shouldn't auto-create a Matrix room for it.
-			return fmt.Errorf("failed to get chat info: %w", err)
+			return false, fmt.Errorf("failed to get chat info: %w", err)
 		}
 	}
 	if chatInfo != nil {
@@ -872,7 +867,7 @@ func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	}
 	resp, err := intent.CreateRoom(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	doBackfill := portal.bridge.Config.Bridge.Backfill.Enable && portal.bridge.Config.Bridge.Backfill.InitialLimit > 0
 	if doBackfill {
@@ -930,6 +925,10 @@ func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 			defer portal.backfillLock.Unlock()
 			portal.log.Debugln("Starting initial backfill")
 			portal.forwardBackfill(firstLiveMessage)
+			if firstLiveMessage != nil {
+				// Publish the trigger before another sync can import it.
+				portal.handleIncomingMessage(firstLiveMessage)
+			}
 		}()
 	}
 	portal.log.Debugln("Finished creating Matrix room")
@@ -938,7 +937,7 @@ func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 		portal.bridge.IM.SendChatBridgeResult(portal.GUID, portal.MXID)
 	}
 
-	return nil
+	return doBackfill && firstLiveMessage != nil, nil
 }
 
 func (portal *Portal) addToSpace(user *User) {
@@ -2128,6 +2127,16 @@ func (portal *Portal) getIntentForMessage(msg *imessage.Message, dbMessage *data
 		return puppet.Intent
 	}
 	return portal.MainIntent()
+}
+
+func (portal *Portal) handleIncomingMessage(msg *imessage.Message) {
+	if msg.HistoricalRecovery && portal.bridge.Config.Homeserver.Software == bridgeconfig.SoftwareHungry && portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
+		if !portal.bridge.BlueBubblesHasMessage(portal.GUID, msg.GUID) {
+			portal.sendBackfill("bridge-recovery-"+msg.GUID, []*imessage.Message{msg}, false, true, false)
+		}
+		return
+	}
+	portal.HandleiMessage(msg)
 }
 
 func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {

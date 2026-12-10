@@ -407,6 +407,9 @@ func (portal *Portal) sendBackfillToMatrixServer(batchSending, forward, forwardI
 			portal.log.Errorln("Failed to batch send history:", err)
 			return nil, err
 		}
+		if len(resp.EventIDs) != len(events) {
+			return nil, fmt.Errorf("Beeper returned %d event IDs for %d backfill events", len(resp.EventIDs), len(events))
+		}
 		eventIDs = resp.EventIDs
 	} else {
 		eventIDs = make([]id.EventID, len(events))

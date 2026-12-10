@@ -199,9 +199,12 @@ func (imh *iMessageHandler) HandleMessage(msg *imessage.Message) {
 		if imh.bridge.Config.IMessage.Platform == "bluebubbles" && msg.ItemType == imessage.ItemTypeMessage {
 			firstLiveMessage = msg
 		}
-		err := portal.createMatrixRoom(nil, nil, firstLiveMessage)
+		handled, err := portal.createMatrixRoom(nil, nil, firstLiveMessage)
 		if err != nil {
 			imh.log.Warnfln("Failed to create Matrix room to handle message: %v", err)
+			return
+		}
+		if handled {
 			return
 		}
 	}
