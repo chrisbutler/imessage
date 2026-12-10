@@ -12,6 +12,20 @@ type RecoveryMessage struct {
 	GUID     string `json:"guid"`
 }
 
+func (item RecoveryMessage) key() string { return item.ChatGUID + "/" + item.GUID }
+
+type rowRecoveryJob struct {
+	item    RecoveryMessage
+	started time.Time
+}
+
+type rowRecoveryResult struct {
+	item RecoveryMessage
+	err  error
+}
+
+type rowRecoverySchedule func(rowRecoveryJob) bool
+
 type RowRecoveryState struct {
 	RowID   int               `json:"row_id"`
 	Pending []RecoveryMessage `json:"pending,omitempty"`
@@ -54,7 +68,7 @@ func (bb *blueBubbles) recoveryRows(afterRowID, limit int, afterTime int64, sort
 	return response.Data, response.Metadata.OrderBy == "rowId", err
 }
 
-func (bb *blueBubbles) reconcileMessageRows(bridge rowRecoveryBridge, queued map[string]time.Time, started time.Time) (bool, int, error) {
+func (bb *blueBubbles) reconcileMessageRows(bridge rowRecoveryBridge, queued map[string]time.Time, started time.Time, schedule rowRecoverySchedule) (bool, int, error) {
 	state, err := bridge.LoadBlueBubblesRowRecovery()
 	if err != nil {
 		return true, 0, err
@@ -113,10 +127,9 @@ func (bb *blueBubbles) reconcileMessageRows(bridge rowRecoveryBridge, queued map
 	bb.health.LastIndexed = started
 	bb.healthLock.Unlock()
 
-	var retryErr error
 	remaining := state.Pending[:0]
 	for _, item := range state.Pending {
-		key := item.ChatGUID + "/" + item.GUID
+		key := item.key()
 		if bridge.BlueBubblesHasMessage(item.ChatGUID, item.GUID) {
 			delete(queued, key)
 			continue
@@ -125,9 +138,8 @@ func (bb *blueBubbles) reconcileMessageRows(bridge rowRecoveryBridge, queued map
 		if time.Since(queued[key]) < 2*time.Minute {
 			continue
 		}
-		queued[key] = time.Now()
-		if err := bb.replayRecoveryMessage(item, started); err != nil {
-			retryErr = err
+		if schedule(rowRecoveryJob{item, started}) {
+			queued[key] = time.Now()
 		}
 	}
 	if len(remaining) < len(state.Pending) {
@@ -136,7 +148,24 @@ func (bb *blueBubbles) reconcileMessageRows(bridge rowRecoveryBridge, queued map
 			return true, len(state.Pending), err
 		}
 	}
-	return true, len(remaining), retryErr
+	return true, len(remaining), nil
+}
+
+func (bb *blueBubbles) runRowRecovery(jobs <-chan rowRecoveryJob, done chan<- rowRecoveryResult) {
+	ctx := bb.requestContext()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-jobs:
+			err := bb.replayRecoveryMessage(job.item, job.started)
+			select {
+			case <-ctx.Done():
+				return
+			case done <- rowRecoveryResult{job.item, err}:
+			}
+		}
+	}
 }
 
 func (bb *blueBubbles) replayRecoveryMessage(item RecoveryMessage, started time.Time) error {

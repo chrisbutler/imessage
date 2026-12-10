@@ -202,14 +202,25 @@ func (portal *Portal) convertBackfill(messages []*imessage.Message) ([]*event.Ev
 func (portal *Portal) convertTapbacks(messages []*imessage.Message, batchTargets map[messageIndex]*database.Message) ([]*event.Event, []messageWithIndex) {
 	events := make([]*event.Event, 0, len(messages))
 	metas := make([]messageWithIndex, 0, len(messages))
-	for _, msg := range messages {
-		//Only want tapbacks
+	type reactionKey struct {
+		target messageIndex
+		sender string
+	}
+	seen := make(map[reactionKey]bool)
+	// Keep the most recent version of each reaction in the source history.
+	// A reaction already in the room takes precedence over an imported one.
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := messages[i]
 		if msg.Tapback == nil {
 			continue
 		}
 
-		intent := portal.getIntentForMessage(msg, nil)
 		target := messageIndex{msg.Tapback.TargetGUID, msg.Tapback.TargetPart}
+		key := reactionKey{target, msg.Sender.String()}
+		if seen[key] || (portal.bridge.DB != nil && portal.bridge.DB.Tapback.GetByGUID(portal.GUID, target.GUID, target.Index, key.sender) != nil) {
+			continue
+		}
+		seen[key] = true
 		dbMessage := batchTargets[target]
 		if dbMessage == nil {
 			dbMessage = portal.bridge.DB.Message.GetByGUID(portal.GUID, target.GUID, target.Index)
@@ -220,6 +231,10 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message, batchTargets
 			continue
 		}
 
+		intent := portal.getIntentForMessage(msg, nil)
+		if intent == nil {
+			continue
+		}
 		evt := &event.Event{
 			Sender:    intent.UserID,
 			Type:      event.EventReaction,
@@ -243,6 +258,8 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message, batchTargets
 		events = append(events, evt)
 		metas = append(metas, messageWithIndex{msg, intent, dbMessage, 0})
 	}
+	slices.Reverse(events)
+	slices.Reverse(metas)
 	return events, metas
 }
 

@@ -82,20 +82,41 @@ func (bb *blueBubbles) recoverHistory() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	pending := map[string]time.Time{}
+	const parallelRecoveries = 4
+	jobs := make(chan rowRecoveryJob, parallelRecoveries)
+	done := make(chan rowRecoveryResult, parallelRecoveries)
+	activeChats := make(map[string]bool)
+	for range parallelRecoveries {
+		go bb.runRowRecovery(jobs, done)
+	}
+	schedule := func(job rowRecoveryJob) bool {
+		if activeChats[job.item.ChatGUID] || len(activeChats) >= parallelRecoveries {
+			return false
+		}
+		activeChats[job.item.ChatGUID] = true
+		jobs <- job
+		return true
+	}
 	for {
-		err := bb.reconcileHistory(pending)
+		err := bb.reconcileHistory(pending, schedule)
 		if err != nil {
 			bb.log.Warn().Err(err).Msg("Text/media reconciliation incomplete; will retry")
 		}
 		select {
 		case <-bb.requestContext().Done():
 			return
+		case result := <-done:
+			delete(activeChats, result.item.ChatGUID)
+			pending[result.item.key()] = time.Now()
+			if result.err != nil {
+				bb.log.Warn().Err(result.err).Str("message_guid", result.item.GUID).Msg("Could not recover message; retry pending")
+			}
 		case <-ticker.C:
 		case <-bb.recoveryWake:
 		}
 	}
 }
-func (bb *blueBubbles) reconcileHistory(pending map[string]time.Time) error {
+func (bb *blueBubbles) reconcileHistory(pending map[string]time.Time, schedule rowRecoverySchedule) error {
 	bridge, ok := bb.bridge.(recoveryBridge)
 	if !ok {
 		return nil
@@ -119,7 +140,7 @@ func (bb *blueBubbles) reconcileHistory(pending map[string]time.Time) error {
 	}()
 	if rowBridge, ok := bridge.(rowRecoveryBridge); ok {
 		var supported bool
-		supported, missing, scanErr = bb.reconcileMessageRows(rowBridge, pending, started)
+		supported, missing, scanErr = bb.reconcileMessageRows(rowBridge, pending, started, schedule)
 		if supported || scanErr != nil {
 			if scanErr == nil && missing == 0 {
 				bridge.BlueBubblesRecoveryComplete(started)

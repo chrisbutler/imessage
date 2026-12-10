@@ -1,6 +1,7 @@
 package bluebubbles
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,50 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-imessage/imessage"
 )
+
+func TestRecoveryCanDeliverTextWhileAttachmentIsWaiting(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	waiting := make(chan struct{})
+	photo, text := RecoveryMessage{"any;-;+12025550123", "photo"}, RecoveryMessage{"any;-;+12025550124", "text"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/message/photo":
+			close(waiting)
+			<-r.Context().Done()
+		case "/api/v1/message/text":
+			json.NewEncoder(w).Encode(map[string]any{"status": 200, "data": Message{
+				GUID: text.GUID, Chats: []Chat{{GUID: text.ChatGUID}}, Text: "ready",
+			}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	defer stop()
+	bb := &blueBubbles{
+		bridge: &testBridge{cfg: imessage.PlatformConfig{BlueBubblesURL: server.URL}}, ctx: ctx,
+		log: zerolog.Nop(), messageChan: make(chan *imessage.Message, 1),
+	}
+	jobs, results := make(chan rowRecoveryJob, 2), make(chan rowRecoveryResult, 2)
+	go bb.runRowRecovery(jobs, results)
+	go bb.runRowRecovery(jobs, results)
+	jobs <- rowRecoveryJob{photo, time.Now()}
+	select {
+	case <-waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attachment recovery never started")
+	}
+	jobs <- rowRecoveryJob{text, time.Now()}
+	select {
+	case msg := <-bb.messageChan:
+		if msg.GUID != text.GUID {
+			t.Fatalf("wrong message recovered: %s", msg.GUID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("attachment blocked an unrelated text")
+	}
+}
 
 type rowRecoveryTestBridge struct {
 	*recoveryTestBridge
@@ -87,13 +132,21 @@ func TestRowRecoveryFindsLateMessagesDespiteRetryingAnOlderAttachment(t *testing
 		testBridge: testBridge{cfg: imessage.PlatformConfig{BlueBubblesURL: server.URL}}, known: map[string]bool{},
 	}}
 	bb := &blueBubbles{bridge: bridge, log: zerolog.Nop(), messageChan: make(chan *imessage.Message, 10)}
-	if err := bb.reconcileHistory(map[string]time.Time{}); err == nil || bridge.state.RowID != photo.OriginalROWID || len(bridge.state.Pending) != 1 {
+	var lastFailure error
+	schedule := func(job rowRecoveryJob) bool {
+		if err := bb.replayRecoveryMessage(job.item, job.started); err != nil {
+			lastFailure = err
+		}
+		return true
+	}
+	if err := bb.reconcileHistory(map[string]time.Time{}, schedule); err != nil || lastFailure == nil || bridge.state.RowID != photo.OriginalROWID || len(bridge.state.Pending) != 1 {
 		t.Fatalf("failed photo did not leave a durable retry and usable cursor: %v %v", err, bridge.state)
 	}
 
 	// A fresh retry map simulates restarting while the photo is still broken.
 	arrived = true
-	if err := bb.reconcileHistory(map[string]time.Time{}); err == nil || bridge.state.RowID != late.OriginalROWID || len(bridge.state.Pending) != 2 {
+	lastFailure = nil
+	if err := bb.reconcileHistory(map[string]time.Time{}, schedule); err != nil || lastFailure == nil || bridge.state.RowID != late.OriginalROWID || len(bridge.state.Pending) != 2 {
 		t.Fatalf("late row was not discovered while retrying the photo: %v %v", err, bridge.state)
 	}
 	select {
@@ -106,7 +159,7 @@ func TestRowRecoveryFindsLateMessagesDespiteRetryingAnOlderAttachment(t *testing
 	}
 	bridge.known[late.GUID] = true
 	photoFailure = false
-	if err := bb.reconcileHistory(map[string]time.Time{}); err != nil || len(bridge.state.Pending) != 1 || !bridge.completed.IsZero() {
+	if err := bb.reconcileHistory(map[string]time.Time{}, schedule); err != nil || len(bridge.state.Pending) != 1 || !bridge.completed.IsZero() {
 		t.Fatalf("unconfirmed photo was treated as delivered: %v %v", err, bridge.state)
 	}
 	select {
@@ -119,7 +172,7 @@ func TestRowRecoveryFindsLateMessagesDespiteRetryingAnOlderAttachment(t *testing
 		t.Fatal("photo was not retried")
 	}
 	bridge.known[photo.GUID] = true
-	if err := bb.reconcileHistory(map[string]time.Time{}); err != nil || len(bridge.state.Pending) != 0 || bridge.completed.IsZero() || len(bb.messageChan) != 0 {
+	if err := bb.reconcileHistory(map[string]time.Time{}, schedule); err != nil || len(bridge.state.Pending) != 0 || bridge.completed.IsZero() || len(bb.messageChan) != 0 {
 		t.Fatalf("recovered items were not settled: %v %v", err, bridge.state)
 	}
 }

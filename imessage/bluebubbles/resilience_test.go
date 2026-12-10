@@ -115,11 +115,11 @@ func TestRecoveryFindsHoleBeforeNewestAndWaitsForDurableMapping(t *testing.T) {
 	bridge := &recoveryTestBridge{testBridge: testBridge{cfg: imessage.PlatformConfig{BlueBubblesURL: server.URL}}, since: now, known: map[string]bool{"latest": true}}
 	bb := &blueBubbles{bridge: bridge, log: zerolog.Nop(), messageChan: make(chan *imessage.Message, 10)}
 	pending := map[string]time.Time{}
-	if err := bb.reconcileHistory(pending); err == nil || !bridge.completed.IsZero() || len(bb.messageChan) != 0 {
+	if err := bb.reconcileHistory(pending, nil); err == nil || !bridge.completed.IsZero() || len(bb.messageChan) != 0 {
 		t.Fatal("failed media was treated as recovered")
 	}
 	mediaFailure = false
-	if err := bb.reconcileHistory(pending); err != nil {
+	if err := bb.reconcileHistory(pending, nil); err != nil {
 		t.Fatal(err)
 	}
 	msg := <-bb.messageChan
@@ -127,11 +127,11 @@ func TestRecoveryFindsHoleBeforeNewestAndWaitsForDurableMapping(t *testing.T) {
 	if msg.GUID != "hole" || !bridge.completed.IsZero() || bb.Health().MissingMessages != 1 {
 		t.Fatal("cursor advanced before persistence")
 	}
-	if err := bb.reconcileHistory(pending); err != nil || len(bb.messageChan) != 0 || downloads != 2 {
+	if err := bb.reconcileHistory(pending, nil); err != nil || len(bb.messageChan) != 0 || downloads != 2 {
 		t.Fatal("requeued in-flight recovery")
 	}
 	bridge.known["hole"] = true
-	if err := bb.reconcileHistory(pending); err != nil || bridge.completed.IsZero() || bb.Health().MissingMessages != 0 || downloads != 2 {
+	if err := bb.reconcileHistory(pending, nil); err != nil || bridge.completed.IsZero() || bb.Health().MissingMessages != 0 || downloads != 2 {
 		t.Fatalf("did not verify durable mapping: %v", err)
 	}
 }
