@@ -41,7 +41,18 @@ func (br *IMBridge) nativeSyncPortals(portals []*Portal) []*Portal {
 		br.ZLog.Warn().Err(err).Msg("Native chat inventory unavailable; deferring metadata sync")
 		return nil
 	}
-	return filterNativePortals(portals, chats)
+	return filterNativePortals(portals, br.withNativeAliases(chats))
+}
+
+func (br *IMBridge) withNativeAliases(chats []imessage.ChatIdentifier) []imessage.ChatIdentifier {
+	result := make([]imessage.ChatIdentifier, 0, len(chats))
+	for _, chat := range chats {
+		if portal := br.DB.Portal.GetByGUID(chat.ChatGUID); portal != nil && portal.GUID != chat.ChatGUID {
+			result = append(result, imessage.ChatIdentifier{ChatGUID: portal.GUID, ThreadID: chat.ThreadID})
+		}
+		result = append(result, chat)
+	}
+	return result
 }
 func filterNativePortals(portals []*Portal, chats []imessage.ChatIdentifier) []*Portal {
 	native := make(map[string]bool, len(chats))

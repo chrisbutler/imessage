@@ -28,7 +28,8 @@ import (
 )
 
 type Message struct {
-	RowID int `json:"-"`
+	RowID              int  `json:"-"`
+	HistoricalRecovery bool `json:"-"`
 
 	GUID           string     `json:"guid"`
 	Time           time.Time  `json:"-"`

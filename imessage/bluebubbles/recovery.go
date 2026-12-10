@@ -23,6 +23,7 @@ type TransportHealth struct {
 	QueueLength     int       `json:"queue_length"`
 	QueueOverflows  uint64    `json:"queue_overflows"`
 	LastScan        time.Time `json:"last_scan"`
+	LastIndexed     time.Time `json:"last_indexed"`
 	LastVerified    time.Time `json:"last_verified"`
 	MissingMessages int       `json:"missing_messages"`
 	RecoveryError   string    `json:"recovery_error,omitempty"`
@@ -116,6 +117,16 @@ func (bb *blueBubbles) reconcileHistory(pending map[string]time.Time) error {
 			bb.health.LastVerified = started
 		}
 	}()
+	if rowBridge, ok := bridge.(rowRecoveryBridge); ok {
+		var supported bool
+		supported, missing, scanErr = bb.reconcileMessageRows(rowBridge, pending, started)
+		if supported || scanErr != nil {
+			if scanErr == nil && missing == 0 {
+				bridge.BlueBubblesRecoveryComplete(started)
+			}
+			return scanErr
+		}
+	}
 	since := bridge.BlueBubblesRecoverySince().Add(-24 * time.Hour)
 	chats, err := bb.GetChatsWithMessagesAfter(since)
 	if err != nil {
@@ -140,14 +151,7 @@ func (bb *blueBubbles) reconcileHistory(pending map[string]time.Time) error {
 			continue
 		}
 		for _, raw := range messages {
-			// Service records and reactions aren't ordinary message mappings.
-			if raw.AssociatedMessageGUID != "" || raw.ItemType != 0 || raw.IsSystemMessage || raw.IsServiceMessage || raw.GUID == "" {
-				continue
-			}
-			if raw.Error != 0 {
-				continue
-			} // Failed outgoing sends are reported by the status handler.
-			if raw.Text == "" && len(raw.Attachments) == 0 && len(raw.AttributedBody) == 0 && !raw.HasPayloadData {
+			if !recoverableMessage(raw) {
 				continue
 			}
 			key := chat.ChatGUID + "/" + raw.GUID

@@ -598,6 +598,7 @@ func (br *IMBridge) StartupSync() {
 			}
 			portal.Sync(true)
 			alreadySynced[portal.GUID] = true
+			alreadySynced[portal.nativeChatGUID()] = true
 			if forceUpdateBridgeInfo {
 				portal.UpdateBridgeInfo()
 			}

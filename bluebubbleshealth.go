@@ -7,10 +7,33 @@ import (
 	"strconv"
 	"time"
 
+	"go.mau.fi/mautrix-imessage/imessage"
 	"go.mau.fi/mautrix-imessage/imessage/bluebubbles"
 )
 
-const recoveryCursorKey = "bluebubbles_text_media_verified_at"
+const (
+	recoveryCursorKey = "bluebubbles_text_media_verified_at"
+	recoveryRowKey    = "bluebubbles_text_media_row_recovery"
+)
+
+func (br *IMBridge) LoadBlueBubblesRowRecovery() (state bluebubbles.RowRecoveryState, err error) {
+	if value := br.DB.KV.Get(recoveryRowKey); value != "" {
+		err = json.Unmarshal([]byte(value), &state)
+	}
+	return
+}
+
+func (br *IMBridge) SaveBlueBubblesRowRecovery(state bluebubbles.RowRecoveryState) error {
+	value, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	_, err = br.DB.Exec(`
+		INSERT INTO kv_store (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value=excluded.value
+	`, recoveryRowKey, string(value))
+	return err
+}
 
 func (br *IMBridge) BlueBubblesRecoverySince() time.Time {
 	ts, err := strconv.ParseInt(br.DB.KV.Get(recoveryCursorKey), 10, 64)
@@ -29,7 +52,21 @@ func (br *IMBridge) BlueBubblesHasPortal(chat string) bool {
 	return portal != nil && portal.MXID != ""
 }
 func (br *IMBridge) BlueBubblesHasMessage(chat, guid string) bool {
-	return br.DB.Message.GetLastByGUID(chat, guid) != nil
+	if known := br.DB.Message.GetLastByGUID(chat, guid); known != nil && known.MXID != "" {
+		return true
+	}
+	// A native GUID already bridged to an older copy of the same direct chat
+	// is accounted for even if Messages now reports a unified chat ID.
+	native := imessage.ParseIdentifier(chat)
+	if native.IsGroup || native.LocalID == "" {
+		return false
+	}
+	mapped := br.DB.Message.FindChatByGUID(guid)
+	if mapped == "" {
+		return false
+	}
+	other := imessage.ParseIdentifier(mapped)
+	return !other.IsGroup && other.LocalID == native.LocalID
 }
 func (br *IMBridge) writeBlueBubblesHealth() {
 	connector, ok := br.IM.(interface {

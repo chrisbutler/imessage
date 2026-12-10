@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"runtime/debug"
+	"sort"
 	"time"
 
 	"go.mau.fi/util/dbutil"
@@ -59,22 +60,7 @@ func (user *User) handleHistorySyncsLoop(ctx context.Context) {
 	go user.HandleBackfillRequestsLoop(ctx)
 }
 
-func (portal *Portal) lockBackfill() {
-	portal.backfillLock.Lock()
-	portal.backfillWait.Wait()
-	portal.backfillWait.Add(1)
-	select {
-	case portal.backfillStart <- struct{}{}:
-	default:
-	}
-}
-
-func (portal *Portal) unlockBackfill() {
-	portal.backfillWait.Done()
-	portal.backfillLock.Unlock()
-}
-
-func (portal *Portal) forwardBackfill() {
+func (portal *Portal) forwardBackfill(firstLiveMessage *imessage.Message) {
 	defer func() {
 		if err := recover(); err != nil {
 			portal.log.Errorfln("Panic while backfilling: %v\n%s", err, string(debug.Stack()))
@@ -84,6 +70,7 @@ func (portal *Portal) forwardBackfill() {
 	var messages []*imessage.Message
 	var err error
 	var backfillID string
+	chatGUID := portal.nativeChatGUID()
 	lastMessage := portal.bridge.DB.Message.GetLastInChat(portal.GUID)
 	if lastMessage == nil && portal.BackfillStartTS == 0 {
 		if portal.bridge.Config.Bridge.Backfill.InitialLimit <= 0 {
@@ -92,20 +79,28 @@ func (portal *Portal) forwardBackfill() {
 		}
 		portal.log.Debugfln("Fetching up to %d messages for initial backfill", portal.bridge.Config.Bridge.Backfill.InitialLimit)
 		backfillID = fmt.Sprintf("bridge-initial-%s::%d", portal.Identifier.LocalID, time.Now().UnixMilli())
-		messages, err = portal.bridge.IM.GetMessagesWithLimit(portal.GUID, portal.bridge.Config.Bridge.Backfill.InitialLimit, backfillID)
+		limit := portal.bridge.Config.Bridge.Backfill.InitialLimit
+		if firstLiveMessage != nil {
+			// BlueBubbles' before bound is inclusive. Leave room for the live event
+			// in the query, then exclude it before importing history.
+			messages, err = portal.bridge.IM.GetMessagesBeforeWithLimit(chatGUID, firstLiveMessage.Time, limit+1)
+			messages = historyBeforeLiveMessage(messages, firstLiveMessage, limit)
+		} else {
+			messages, err = portal.bridge.IM.GetMessagesWithLimit(chatGUID, limit, backfillID)
+		}
 	} else if lastMessage != nil {
 		portal.log.Debugfln("Fetching messages since %s for catchup backfill", lastMessage.Time().String())
 		backfillID = fmt.Sprintf("bridge-catchup-msg-%s::%s::%d", portal.Identifier.LocalID, lastMessage.GUID, time.Now().UnixMilli())
-		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, lastMessage.Time().Add(1*time.Millisecond), backfillID)
+		messages, err = portal.bridge.IM.GetMessagesSinceDate(chatGUID, lastMessage.Time().Add(1*time.Millisecond), backfillID)
 	} else if portal.BackfillStartTS != 0 {
 		startTime := time.UnixMilli(portal.BackfillStartTS)
 		portal.log.Debugfln("Fetching messages since %s for catchup backfill after portal recovery", startTime.String())
 		backfillID = fmt.Sprintf("bridge-catchup-ts-%s::%d::%d", portal.Identifier.LocalID, startTime.UnixMilli(), time.Now().UnixMilli())
-		messages, err = portal.bridge.IM.GetMessagesSinceDate(portal.GUID, startTime, backfillID)
+		messages, err = portal.bridge.IM.GetMessagesSinceDate(chatGUID, startTime, backfillID)
 	}
 	allSkipped := true
 	for index, msg := range messages {
-		if portal.bridge.DB.Message.GetByGUID(msg.ChatGUID, msg.GUID, 0) != nil {
+		if portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, 0) != nil {
 			portal.log.Debugfln("Skipping duplicate message %s at start of forward backfill batch", msg.GUID)
 			continue
 		}
@@ -121,6 +116,20 @@ func (portal *Portal) forwardBackfill() {
 	} else {
 		portal.sendBackfill(backfillID, messages, true, false, false)
 	}
+}
+
+func historyBeforeLiveMessage(messages []*imessage.Message, live *imessage.Message, limit int) []*imessage.Message {
+	history := messages[:0]
+	for _, msg := range messages {
+		if msg.GUID == live.GUID || msg.Time.After(live.Time) || (msg.Time.Equal(live.Time) && msg.RowID > 0 && live.RowID > 0 && msg.RowID >= live.RowID) {
+			continue
+		}
+		history = append(history, msg)
+	}
+	if len(history) > limit {
+		history = history[len(history)-limit:]
+	}
+	return history
 }
 
 func (portal *Portal) deterministicEventID(messageID string, partIndex int) id.EventID {
@@ -150,7 +159,7 @@ func (portal *Portal) convertBackfill(messages []*imessage.Message) ([]*event.Ev
 	metas := make([]messageWithIndex, 0, len(messages))
 	metaIndexes := make(map[messageIndex]int, len(messages))
 	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
-	var isRead bool
+	var latest *imessage.Message
 	for _, msg := range messages {
 		if msg.Tapback != nil {
 			continue
@@ -182,17 +191,17 @@ func (portal *Portal) convertBackfill(messages []*imessage.Message) ([]*event.Ev
 			metas = append(metas, messageWithIndex{msg, intent, nil, index})
 			metaIndexes[messageIndex{msg.GUID, index}] = len(metas)
 		}
-		isRead = msg.IsRead || msg.IsFromMe || (unreadThreshold >= 0 && time.Since(msg.Time) > unreadThreshold)
+		if len(converted) > 0 && (latest == nil || !msg.Time.Before(latest.Time)) {
+			latest = msg
+		}
 	}
+	isRead := latest != nil && !latest.HistoricalRecovery && (latest.IsRead || latest.IsFromMe || (unreadThreshold >= 0 && time.Since(latest.Time) > unreadThreshold))
 	return events, metas, metaIndexes, isRead, nil
 }
 
-func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Event, []messageWithIndex, map[messageIndex]int, bool, error) {
+func (portal *Portal) convertTapbacks(messages []*imessage.Message, batchTargets map[messageIndex]*database.Message) ([]*event.Event, []messageWithIndex) {
 	events := make([]*event.Event, 0, len(messages))
 	metas := make([]messageWithIndex, 0, len(messages))
-	metaIndexes := make(map[messageIndex]int, len(messages))
-	unreadThreshold := time.Duration(portal.bridge.Config.Bridge.Backfill.UnreadHoursThreshold) * time.Hour
-	var isRead bool
 	for _, msg := range messages {
 		//Only want tapbacks
 		if msg.Tapback == nil {
@@ -200,10 +209,14 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 		}
 
 		intent := portal.getIntentForMessage(msg, nil)
-		dbMessage := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.Tapback.TargetGUID, msg.Tapback.TargetPart)
+		target := messageIndex{msg.Tapback.TargetGUID, msg.Tapback.TargetPart}
+		dbMessage := batchTargets[target]
+		if dbMessage == nil {
+			dbMessage = portal.bridge.DB.Message.GetByGUID(portal.GUID, target.GUID, target.Index)
+		}
 		if dbMessage == nil {
 			//TODO BUG: This occurs when trying to find the target reaction for a rich link, related to #183
-			portal.log.Errorfln("Failed to get target message for tabpack, %+v", msg)
+			portal.log.Debugfln("No target for history tapback %s", msg.GUID)
 			continue
 		}
 
@@ -229,11 +242,44 @@ func (portal *Portal) convertTapbacks(messages []*imessage.Message) ([]*event.Ev
 
 		events = append(events, evt)
 		metas = append(metas, messageWithIndex{msg, intent, dbMessage, 0})
-		metaIndexes[messageIndex{msg.GUID, 0}] = len(metas)
-
-		isRead = msg.IsRead || msg.IsFromMe || (unreadThreshold >= 0 && time.Since(msg.Time) > unreadThreshold)
 	}
-	return events, metas, metaIndexes, isRead, nil
+	return events, metas
+}
+
+// Hungry can resolve tapback targets in the same batch by their deterministic
+// event IDs. Interleave them by time so old reactions cannot replace the
+// newest message as the room's latest activity.
+func (portal *Portal) addTapbacksToBeeperBatch(events []*event.Event, metas []messageWithIndex, messages []*imessage.Message) ([]*event.Event, []messageWithIndex) {
+	targets := make(map[messageIndex]*database.Message, len(metas))
+	for i, meta := range metas {
+		targets[messageIndex{meta.GUID, meta.Index}] = &database.Message{
+			GUID: meta.GUID, Part: meta.Index, MXID: events[i].ID, Timestamp: events[i].Timestamp,
+		}
+	}
+	tapbackEvents, tapbackMetas := portal.convertTapbacks(messages, targets)
+	if len(tapbackEvents) == 0 {
+		return events, metas
+	}
+	type orderedEvent struct {
+		event *event.Event
+		meta  messageWithIndex
+		order int64
+	}
+	ordered := make([]orderedEvent, 0, len(events)+len(tapbackEvents))
+	for i, evt := range events {
+		ordered = append(ordered, orderedEvent{evt, metas[i], evt.Timestamp})
+	}
+	for i, evt := range tapbackEvents {
+		meta := tapbackMetas[i]
+		ordered = append(ordered, orderedEvent{evt, meta, max(evt.Timestamp, meta.TapbackTarget.Timestamp)})
+	}
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].order < ordered[j].order })
+	events, metas = events[:0], metas[:0]
+	for _, item := range ordered {
+		events = append(events, item.event)
+		metas = append(metas, item.meta)
+	}
+	return events, metas
 }
 
 func (portal *Portal) sendBackfill(backfillID string, messages []*imessage.Message, forward, forwardIfNoMessages, markAsRead bool) (success bool) {
@@ -277,6 +323,10 @@ func (portal *Portal) sendBackfill(backfillID string, messages []*imessage.Messa
 		return false
 	}
 	portal.log.Debugfln("Converted %d messages into %d message events to backfill", len(messages), len(events))
+	combinedBatch := batchSending && portal.bridge.Config.Homeserver.Software == bridgeconfig.SoftwareHungry
+	if combinedBatch {
+		events, metas = portal.addTapbacksToBeeperBatch(events, metas, validMessages)
+	}
 	if len(events) == 0 {
 		return true
 	}
@@ -286,19 +336,18 @@ func (portal *Portal) sendBackfill(backfillID string, messages []*imessage.Messa
 		return false
 	}
 	portal.addBackfillToDB(metas, eventIDs, idMap, backfillID)
-
-	//We have to process tapbacks after all other messages because we need texts in the DB in order to target them
-	events, metas, metaIndexes, isRead, err = portal.convertTapbacks(validMessages)
-	if err != nil {
-		portal.log.Errorfln("Failed to convert tapbacks for backfill: %v", err)
-		return false
+	if combinedBatch {
+		return true
 	}
+
+	// Other homeservers need the message event IDs before sending reactions.
+	events, metas = portal.convertTapbacks(validMessages, nil)
 	portal.log.Debugfln("Converted %d messages into %d tapbacks events to backfill", len(messages), len(events))
 	if len(events) == 0 {
 		return true
 	}
 
-	eventIDs, sendErr = portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, markAsRead, isRead, events, metas, metaIndexes)
+	eventIDs, sendErr = portal.sendBackfillToMatrixServer(batchSending, forward, forwardIfNoMessages, false, false, events, metas, nil)
 	if sendErr != nil {
 		return false
 	}
@@ -443,7 +492,8 @@ func (user *User) backfillInChunks(req *database.Backfill, portal *Portal) {
 
 	// If the message was before the unread hours threshold, mark it as
 	// read.
-	lastMessages, err := user.bridge.IM.GetMessagesWithLimit(portal.GUID, 1, backfillID)
+	chatGUID := portal.nativeChatGUID()
+	lastMessages, err := user.bridge.IM.GetMessagesWithLimit(chatGUID, 1, backfillID)
 	if err != nil {
 		user.log.Errorfln("Failed to get last message from database")
 		return
@@ -454,9 +504,9 @@ func (user *User) backfillInChunks(req *database.Backfill, portal *Portal) {
 
 	var allMsgs []*imessage.Message
 	if req.MaxTotalEvents >= 0 {
-		allMsgs, err = user.bridge.IM.GetMessagesBeforeWithLimit(portal.GUID, timeEnd, req.MaxTotalEvents)
+		allMsgs, err = user.bridge.IM.GetMessagesBeforeWithLimit(chatGUID, timeEnd, req.MaxTotalEvents)
 	} else {
-		allMsgs, err = user.bridge.IM.GetMessagesBetween(portal.GUID, timeStart, timeEnd)
+		allMsgs, err = user.bridge.IM.GetMessagesBetween(chatGUID, timeStart, timeEnd)
 	}
 	if err != nil {
 		user.log.Errorfln("Failed to get messages between %v and %v: %v", req.TimeStart, timeEnd, err)

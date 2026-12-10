@@ -60,6 +60,7 @@ func (br *IMBridge) GetPortalByMXID(mxid id.RoomID) *Portal {
 }
 
 func (br *IMBridge) GetPortalByGUID(guid string) *Portal {
+	br.linkBlueBubblesDirectChat(guid)
 	return br.GetPortalByGUIDWithTransaction(nil, guid)
 }
 
@@ -216,7 +217,6 @@ func (br *IMBridge) NewPortal(dbPortal *database.Portal) *Portal {
 		ReadReceipts:    make(chan *imessage.ReadReceipt, 100),
 		MessageStatuses: make(chan *imessage.SendMessageStatus, 100),
 		MatrixMessages:  make(chan *event.Event, 100),
-		backfillStart:   make(chan struct{}),
 	}
 	portal.log = maulogadapt.ZeroAsMau(&portal.zlog)
 	if !br.IM.Capabilities().MessageSendResponses {
@@ -245,8 +245,6 @@ type Portal struct {
 	ReadReceipts    chan *imessage.ReadReceipt
 	MessageStatuses chan *imessage.SendMessageStatus
 	MatrixMessages  chan *event.Event
-	backfillStart   chan struct{}
-	backfillWait    sync.WaitGroup
 	backfillLock    sync.Mutex
 
 	roomCreateLock   sync.Mutex
@@ -407,7 +405,7 @@ func (portal *Portal) Sync(backfill bool) {
 	}
 
 	if !portal.IsPrivateChat() {
-		chatInfo, err := portal.bridge.IM.GetChatInfo(portal.GUID, portal.ThreadID)
+		chatInfo, err := portal.bridge.IM.GetChatInfo(portal.nativeChatGUID(), portal.ThreadID)
 		if err != nil {
 			portal.log.Errorln("Failed to get chat info:", err)
 		}
@@ -429,9 +427,9 @@ func (portal *Portal) Sync(backfill bool) {
 	}
 
 	if backfill && portal.bridge.Config.Bridge.Backfill.Enable {
-		portal.lockBackfill()
-		portal.forwardBackfill()
-		portal.unlockBackfill()
+		portal.backfillLock.Lock()
+		portal.forwardBackfill(nil)
+		portal.backfillLock.Unlock()
 	}
 }
 
@@ -509,17 +507,24 @@ func (portal *Portal) handleMessageLoop() {
 		case msg := <-portal.Messages:
 			start = time.Now()
 			thing = "iMessage"
-			portal.HandleiMessage(msg)
+			portal.backfillLock.Lock()
+			if msg.HistoricalRecovery && portal.bridge.Config.Homeserver.Software == bridgeconfig.SoftwareHungry && portal.bridge.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
+				if !portal.bridge.BlueBubblesHasMessage(portal.GUID, msg.GUID) {
+					portal.sendBackfill("bridge-recovery-"+msg.GUID, []*imessage.Message{msg}, false, true, false)
+				}
+			} else {
+				portal.HandleiMessage(msg)
+			}
+			portal.backfillLock.Unlock()
 		case readReceipt := <-portal.ReadReceipts:
 			start = time.Now()
 			thing = "read receipt"
+			portal.backfillLock.Lock()
 			portal.HandleiMessageReadReceipt(readReceipt)
-		case <-portal.backfillStart:
-			thing = "backfill lock"
-			start = time.Now()
-			portal.backfillWait.Wait()
+			portal.backfillLock.Unlock()
 		case evt := <-portal.MatrixMessages:
 			start = time.Now()
+			portal.backfillLock.Lock()
 			switch evt.Type {
 			case event.EventMessage, event.EventSticker:
 				thing = "Matrix message"
@@ -534,10 +539,13 @@ func (portal *Portal) handleMessageLoop() {
 				thing = "unsupported Matrix event"
 				portal.log.Warnln("Unsupported event type %+v in portal message channel", evt.Type)
 			}
+			portal.backfillLock.Unlock()
 		case msgStatus := <-portal.MessageStatuses:
 			start = time.Now()
 			thing = "message status"
+			portal.backfillLock.Lock()
 			portal.HandleiMessageSendMessageStatus(msgStatus)
+			portal.backfillLock.Unlock()
 		}
 		portal.log.Debugfln(
 			"Handled %s in %s (queued: %di/%dr/%dm/%ds)",
@@ -816,6 +824,10 @@ func (portal *Portal) preCreateDMSync(profileOverride *ProfileOverride) {
 }
 
 func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride) error {
+	return portal.createMatrixRoom(chatInfo, profileOverride, nil)
+}
+
+func (portal *Portal) createMatrixRoom(chatInfo *imessage.ChatInfo, profileOverride *ProfileOverride, firstLiveMessage *imessage.Message) error {
 	portal.roomCreateLock.Lock()
 	defer portal.roomCreateLock.Unlock()
 	if len(portal.MXID) > 0 {
@@ -830,7 +842,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 
 	if chatInfo == nil {
 		portal.log.Debugln("Getting chat info to create Matrix room")
-		chatInfo, err = portal.bridge.IM.GetChatInfo(portal.GUID, portal.ThreadID)
+		chatInfo, err = portal.bridge.IM.GetChatInfo(portal.nativeChatGUID(), portal.ThreadID)
 		if err != nil && !portal.IsPrivateChat() {
 			// If there's no chat info for a group, it probably doesn't exist, and we shouldn't auto-create a Matrix room for it.
 			return fmt.Errorf("failed to get chat info: %w", err)
@@ -865,7 +877,7 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	doBackfill := portal.bridge.Config.Bridge.Backfill.Enable && portal.bridge.Config.Bridge.Backfill.InitialLimit > 0
 	if doBackfill {
 		portal.log.Debugln("Locking backfill (create)")
-		portal.lockBackfill()
+		portal.backfillLock.Lock()
 	}
 	portal.MXID = resp.RoomID
 	portal.log.Debugln("Storing created room ID", portal.MXID, "in database")
@@ -915,10 +927,9 @@ func (portal *Portal) CreateMatrixRoom(chatInfo *imessage.ChatInfo, profileOverr
 	}
 	if doBackfill {
 		go func() {
+			defer portal.backfillLock.Unlock()
 			portal.log.Debugln("Starting initial backfill")
-			portal.forwardBackfill()
-			portal.log.Debugln("Unlocking backfill (create)")
-			portal.unlockBackfill()
+			portal.forwardBackfill(firstLiveMessage)
 		}()
 	}
 	portal.log.Debugln("Finished creating Matrix room")
@@ -1213,7 +1224,7 @@ func (portal *Portal) getTargetGUID(thing string, eventID id.EventID, targetGUID
 		}
 		portal.log.Debugfln("Sending Matrix %s %s to %s (portal guid)", thing, eventID, portal.GUID)
 	}
-	return portal.GUID
+	return portal.nativeChatGUID()
 }
 
 func (portal *Portal) HandleMatrixMessage(evt *event.Event) {

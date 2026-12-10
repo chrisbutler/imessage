@@ -881,6 +881,19 @@ func (bb *blueBubbles) getMessage(guid string) (*Message, error) {
 	return &messageResponse.Data, nil
 }
 
+func (bb *blueBubbles) MessageInChat(messageGUID, chatGUID string) bool {
+	message, err := bb.getMessage(messageGUID)
+	if err != nil || message.GUID != messageGUID {
+		return false
+	}
+	for _, chat := range message.Chats {
+		if chat.GUID == chatGUID {
+			return true
+		}
+	}
+	return false
+}
+
 func (bb *blueBubbles) GetMessage(guid string) (resp *imessage.Message, err error) {
 	bb.log.Trace().Str("guid", guid).Msg("GetMessage")
 
@@ -1706,6 +1719,7 @@ func (bb *blueBubbles) convertBBMessageToiMessage(bbMessage Message) (*imessage.
 	var message imessage.Message
 
 	// Convert bluebubbles.Message to imessage.Message
+	message.RowID = bbMessage.OriginalROWID
 	message.GUID = bbMessage.GUID
 	message.Time = time.UnixMilli(bbMessage.DateCreated)
 	message.Subject = bbMessage.Subject

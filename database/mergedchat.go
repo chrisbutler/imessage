@@ -31,6 +31,27 @@ type MergedChatQuery struct {
 	log log.Logger
 }
 
+// LinkUncreated connects a new native identifier to an existing room. It
+// refuses to replace a source that already owns a room or points at another.
+func (mcq *MergedChatQuery) LinkUncreated(source, target string) (bool, error) {
+	result, err := mcq.db.Exec(`
+		INSERT INTO merged_chat (source_guid, target_guid)
+		SELECT $1, $2
+		WHERE EXISTS (SELECT 1 FROM portal WHERE guid=$2 AND mxid<>'')
+		AND NOT EXISTS (
+			SELECT 1 FROM merged_chat
+			LEFT JOIN portal ON portal.guid=merged_chat.target_guid
+			WHERE source_guid=$1 AND (target_guid<>$1 OR portal.mxid<>'')
+		)
+		ON CONFLICT (source_guid) DO UPDATE SET target_guid=excluded.target_guid
+	`, source, target)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed == 1, err
+}
+
 func (mcq *MergedChatQuery) Set(txn dbutil.Execable, target string, sources ...string) {
 	if txn == nil {
 		txn = mcq.db
